@@ -2,17 +2,18 @@
 
 #include "effectmanager.h"
 
+#include <algorithm>
+
 // Inspired by https://editor.soulmatelights.com/gallery/1177-picasso-3in1
 
 struct TrackingObject {
     float posX;
     float posY;
-    float speedX;
     float speedY;
     float shift;
     uint8_t hue;
     uint8_t state;
-    bool isShift;
+    uint8_t hueStep;
 };
 
 class PatternSMPicasso3in1 : public EffectWithId<PatternSMPicasso3in1>
@@ -30,24 +31,13 @@ class PatternSMPicasso3in1 : public EffectWithId<PatternSMPicasso3in1>
     static constexpr int trackingOBJECT_MAX_COUNT = 100U;
     // maximum number of tracked objects (greatly affects memory consumption)
     TrackingObject trackingObjects[trackingOBJECT_MAX_COUNT];
-    static constexpr int enlargedOBJECT_MAX_COUNT = (MATRIX_WIDTH * 2);
-    // maximum number of complex tracked objects
-    // (less than trackingOBJECT_MAX_COUNT)
-    uint8_t enlargedObjectNUM; // используемое в эффекте количество объектов
-    long enlargedObjectTime[enlargedOBJECT_MAX_COUNT] {0};
+    uint8_t enlargedObjectNUM = 0;
     int _scale {-1};
 
     void PicassoGenerate(bool reset)
     {
-        static int loadingFlag = true;
-        if (reset || loadingFlag)
+        if (reset)
         {
-            loadingFlag = false;
-            if (enlargedObjectNUM > enlargedOBJECT_MAX_COUNT)
-                enlargedObjectNUM = enlargedOBJECT_MAX_COUNT;
-            if (enlargedObjectNUM < 2U)
-                enlargedObjectNUM = 2U;
-
             float minSpeed = 0.2, maxSpeed = 0.8;
 
             for (uint8_t i = 0; i < enlargedObjectNUM; i++)
@@ -64,20 +54,16 @@ class PatternSMPicasso3in1 : public EffectWithId<PatternSMPicasso3in1>
                 trackingObjects[i].shift = +((-maxSpeed / 2) + (maxSpeed * (float)random8(1, 100) / 100));
                 trackingObjects[i].shift += trackingObjects[i].shift > 0 ? minSpeed : -minSpeed;
 
-                trackingObjects[i].state = trackingObjects[i].hue;
+                auto& object = trackingObjects[i];
+                object.state = random8();
+                object.hueStep = std::max(1, std::abs(object.state - object.hue) / 25);
             }
         }
         for (uint8_t i = 0; i < enlargedObjectNUM; i++)
         {
-            if (reset)
-            {
-                trackingObjects[i].state = random8();
-                trackingObjects[i].speedX = (trackingObjects[i].state - trackingObjects[i].hue) / 25;
-            }
-            if (trackingObjects[i].state != trackingObjects[i].hue && trackingObjects[i].speedX)
-            {
-                trackingObjects[i].hue += trackingObjects[i].speedX;
-            }
+            auto& object = trackingObjects[i];
+            const int step = object.hueStep;
+            object.hue += std::clamp(object.state - object.hue, -step, step);
         }
     }
 
@@ -107,7 +93,7 @@ class PatternSMPicasso3in1 : public EffectWithId<PatternSMPicasso3in1>
         PicassoGenerate(false);
         PicassoPosition();
 
-        for (uint8_t i = 0; i < enlargedObjectNUM - 2U; i += 2)
+        for (uint8_t i = 0; i + 1U < enlargedObjectNUM; i += 2)
         {
             g().drawLine(trackingObjects[i].posX, trackingObjects[i].posY, trackingObjects[i + 1U].posX,
                      trackingObjects[i + 1U].posY, CHSV(trackingObjects[i].hue, 255U, 255U));
@@ -126,7 +112,7 @@ class PatternSMPicasso3in1 : public EffectWithId<PatternSMPicasso3in1>
 
         g().DimAll(180);
 
-        for (uint8_t i = 0; i < enlargedObjectNUM - 1U; i++)
+        for (uint8_t i = 0; i + 1U < enlargedObjectNUM; i++)
             g().drawLine(trackingObjects[i].posX, trackingObjects[i].posY, trackingObjects[i + 1U].posX,
                       trackingObjects[i + 1U].posY, CHSV(trackingObjects[i].hue, 255U, 255U));
 
@@ -143,9 +129,9 @@ class PatternSMPicasso3in1 : public EffectWithId<PatternSMPicasso3in1>
         PicassoPosition();
         g().DimAll(180);
 
-        for (uint8_t i = 0; i < enlargedObjectNUM - 2U; i += 2)
+        for (uint8_t i = 0; i + 1U < enlargedObjectNUM; i += 2)
             g().DrawSafeCircle(fabs(trackingObjects[i].posX - trackingObjects[i + 1U].posX),
-                       fabs(trackingObjects[i].posY - trackingObjects[i + 1U].posX),
+                       fabs(trackingObjects[i].posY - trackingObjects[i + 1U].posY),
                        fabs(trackingObjects[i].posX - trackingObjects[i].posY), CHSV(trackingObjects[i].hue, 255U, 255U));
 
         EVERY_N_MILLIS(20000)
@@ -189,43 +175,31 @@ class PatternSMPicasso3in1 : public EffectWithId<PatternSMPicasso3in1>
     }
 
 
-    // This has atomicity issues. It looks at a global (boooo) that
-    // may change the contents of the underlying enlarge/trackingFOO
-    // arrays while they're being traversed. It's just a bad diea
-    // to modify Scale while these are running, so we try to do it
-    // only when Scale changes.
-
     void RecalibrateDrawnObjects()
     {
-        if (Scale < 34U) // если масштаб до 34
-            enlargedObjectNUM = (Scale - 1U) / 32.0 * (enlargedOBJECT_MAX_COUNT - 3U) + 3U;
-        else if (Scale >= 68U) // если масштаб больше 67
-            enlargedObjectNUM = (Scale - 68U) / 32.0 * (enlargedOBJECT_MAX_COUNT - 3U) + 3U;
-        else // для масштабов посередине
-            enlargedObjectNUM = (Scale - 34U) / 33.0 * (enlargedOBJECT_MAX_COUNT - 1U) + 1U;
+        // Keep the width-based density but bound the count before narrowing.
+        // Twice the Tab5 width is 320, larger than both the array and a byte.
+        const int widthScale = MATRIX_WIDTH * 2;
+        int count;
+        if (Scale < 34)
+            count = (Scale - 1) * (widthScale - 3) / 32 + 3;
+        else if (Scale >= 68)
+            count = (Scale - 68) * (widthScale - 3) / 32 + 3;
+        else
+            count = (Scale - 34) * (widthScale - 1) / 33 + 1;
+        enlargedObjectNUM = std::clamp(count, 2, trackingOBJECT_MAX_COUNT);
     }
 
     void Start() override
     {
         g().Clear();
-	    Scale = _scale;
+        Scale = _scale < 1 ? 2 : std::min(_scale, 100);
         RecalibrateDrawnObjects();
+        PicassoGenerate(true);
     }
 
     void Draw() override
     {
-        static int last_scale = _scale;
-
-        // Force a recalibration on effect change.
-        if (last_scale != Scale)
-        {
-            debugA("Recalibrating from %d to %d", last_scale, Scale);
-                PicassoGenerate(true);
-                last_scale = Scale;
-	    }
-
-	    Scale = _scale;
-
         if (Scale < 34U)
             PicassoRoutine1();  // Scale is less than 34
         else if (Scale > 67U)
