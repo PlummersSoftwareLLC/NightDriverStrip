@@ -61,7 +61,7 @@ class NightDriver:
     A Python client for the NightDriverStrip REST API.
     """
 
-    def __init__(self, host, port=12000):
+    def __init__(self, host, port=80):
         """
         Initializes the NightDriver client.
 
@@ -82,6 +82,9 @@ class NightDriver:
 
     def _post(self, endpoint, data=None):
         """Helper for POST requests."""
+        if isinstance(data, dict):
+            # The device accepts lowercase "true" or a nonzero integer.
+            data = {k: str(v).lower() if isinstance(v, bool) else v for k, v in data.items()}
         try:
             response = requests.post(f"{self.base_url}{endpoint}", data=data)
             response.raise_for_status()
@@ -156,7 +159,6 @@ class ColorClient:
     """
     A client for the NightDriver ColorServer.
     """
-    MAX_INVALID_HEADER_MESSAGES = 3 # Limit the number of invalid header messages
 
     def __init__(self, host, port=12000, verbose=False):
         """
@@ -173,7 +175,6 @@ class ColorClient:
         self.data_queue = queue.Queue()
         self.stop_event = threading.Event()
         self.reader_thread = None
-        self.invalid_header_message_count = 0
         self.verbose = verbose
         self.frames_captured = 0
         self.frames_in_error = 0
@@ -199,213 +200,48 @@ class ColorClient:
             self.sock.close()
 
 
-    def _get_data_from_queue(self, n_bytes, timeout_seconds=1.0):
-        data = b''
-        start_time = time.time()
-
-        # Use any previously buffered data
-        if self.internal_buffer:
-            data += self.internal_buffer
-            self.internal_buffer = b''
-
-        while len(data) < n_bytes:
-            remaining_timeout = timeout_seconds - (time.time() - start_time)
-            if remaining_timeout <= 0:
-                if self.verbose: print(f"_get_data_from_queue: Timeout. Needed {n_bytes}, got {len(data)}")
-                return None
-
-            try:
-                chunk = self.data_queue.get(timeout=min(remaining_timeout, 0.1))
-                if chunk is None:
-                    if self.verbose: print("_get_data_from_queue: Reader thread stopped.")
-                    return None
-                data += chunk
-                if self.verbose: print(f"_get_data_from_queue: Got {len(chunk)} bytes, total {len(data)}/{n_bytes}")
-            except queue.Empty:
-                if self.verbose: print("_get_data_from_queue: Queue empty, waiting...")
-                continue
-
-        # Save any extra bytes for future reads
-        if len(data) > n_bytes:
-            self.internal_buffer = data[n_bytes:]
-            data = data[:n_bytes]
-
-        return data
-
-
-    def _find_header(self, timeout_seconds=None):
-        header_bytes = b'DRLC'
-        start_time = time.time()
-
-        while True:
-            if timeout_seconds is not None and (time.time() - start_time) > timeout_seconds:
-                if self.verbose: print(f"_find_header: Timeout reached. Buffer size: {len(self.internal_buffer)}")
-                return None, self.internal_buffer # Overall timeout
-
-            # Try to get a chunk from the queue if we don't have enough data or just to check for more
-            try:
-                # Only wait if we don't have enough for a header
-                wait_time = 0.1 if len(self.internal_buffer) < 12 else 0.001
-                chunk = self.data_queue.get(timeout=wait_time)
-                if chunk is None: # Reader thread has stopped
-                    if self.verbose: print("_find_header: Reader thread stopped (chunk is None).")
-                    return None, self.internal_buffer
-                self.internal_buffer += chunk
-                if self.verbose: print(f"_find_header: Received {len(chunk)} bytes. Current buffer size: {len(self.internal_buffer)}")
-            except queue.Empty:
-                if len(self.internal_buffer) == 0:
-                     if self.verbose: print("_find_header: Queue empty, continuing.")
-                     continue # No data yet, try again
-                # If we have data, fall through to try and find header
-                pass
-
-            # Search for the header in the buffer
-            header_index = self.internal_buffer.find(header_bytes)
-            if header_index != -1:
-                # Found the header, now extract the full 12 bytes (header + width + height)
-                if len(self.internal_buffer) - header_index >= 12:
-                    full_header_data = self.internal_buffer[header_index : header_index + 12]
-                    self.internal_buffer = self.internal_buffer[header_index + 12:] # Consume the header from the buffer
-                    self.invalid_header_message_count = 0 # Reset count on successful sync
-                    if self.verbose: print(f"_find_header: Header found. Full header data size: {len(full_header_data)}, Remaining buffer size: {len(self.internal_buffer)}")
-                    return full_header_data, self.internal_buffer
-                else:
-                    # Not enough bytes for the full header yet, keep what we have and wait for more
-                    if self.verbose: print(f"_find_header: Partial header found. Waiting for more data. Current buffer size: {len(self.internal_buffer)}")
-                    # self.internal_buffer is already set, just continue to get more data
-                    continue
-            else:
-                # Header not found, discard bytes before the last possible start of header
-                # This prevents the buffer from growing indefinitely with junk data
-                if len(self.internal_buffer) > len(header_bytes) - 1:
-                    discard_amt = len(self.internal_buffer) - (len(header_bytes) - 1)
-                    if self.verbose: print(f"_find_header: Header not found. Discarding {discard_amt} bytes. New buffer size: {len(header_bytes) - 1}")
-                    self.internal_buffer = self.internal_buffer[-(len(header_bytes) - 1):]
-                else:
-                    if self.verbose: print(f"_find_header: Header not found. Buffer size: {len(self.internal_buffer)}")
-                # Continue to the outer loop to get more data
-                continue
-
     def capture_frames(self, duration_seconds):
-        """
-        Captures frames for a specified duration.
-
-        Args:
-            duration_seconds: The number of seconds to capture.
-
-        Returns:
-            A list of frames, where each frame is a dictionary with 'width', 'height', and 'pixels'.
-        """
+        """Return complete preview frames, keeping partial frames for the next call."""
         frames = []
-        start_time = time.time()
+        deadline = time.monotonic() + duration_seconds
+        magic = b"DRLC"
 
-        # Initial header synchronization
-        remaining_time = duration_seconds - (time.time() - start_time)
-        if remaining_time <= 0:
-            if self.verbose: print("capture_frames: Initial remaining time <= 0.")
-            return []
+        while time.monotonic() < deadline:
+            # TCP can split one frame across reads or deliver several at once.
+            # Drain buffered frames before waiting for more bytes or EOF.
+            offset = self.internal_buffer.find(magic)
+            if offset < 0:
+                self.internal_buffer = self.internal_buffer[-(len(magic) - 1):]
+            else:
+                self.internal_buffer = self.internal_buffer[offset:]
+                if len(self.internal_buffer) >= 12:
+                    width, height = struct.unpack_from("<II", self.internal_buffer, 4)
+                    end = 12 + width * height * 3
+                    if len(self.internal_buffer) >= end:
+                        pixels = list(struct.iter_unpack("BBB", self.internal_buffer[12:end]))
+                        self.internal_buffer = self.internal_buffer[end:]
+                        frames.append({"width": width, "height": height, "pixels": pixels})
+                        self.frames_captured += 1
+                        continue
 
-        header_data, current_buffer = self._find_header(remaining_time)
-        if header_data is None:
-            if self.verbose: print("capture_frames: Initial header not found or timeout.")
-            return []
-
-        header = struct.unpack('>I', header_data[0:4])[0]
-        width, height = struct.unpack('<II', header_data[4:12])
-        if header != 0x44524C43:
-            if self.verbose: print(f"capture_frames: Initial header invalid: {header:08x}")
-            return []
-
-        num_leds = width * height
-        pixel_data_size = num_leds * 3 # 3 bytes per RGB pixel
-        if self.verbose: print(f"capture_frames: Initial frame dimensions: {width}x{height}, pixel data size: {pixel_data_size}")
-
-        while time.time() - start_time < duration_seconds:
-            remaining_time = duration_seconds - (time.time() - start_time)
-            if remaining_time <= 0:
-                if self.verbose: print("capture_frames: Overall duration timeout reached.")
-                break # Overall timeout
-
-            try:
-                # Pre-fill pixel_data with any remaining buffer from _find_header
-                # NOTE: _find_header already updated self.internal_buffer to point to the data after header
-                pixel_data = self.internal_buffer
-                # We need to detach pixel_data from internal_buffer for now, or just consume it
-                # Logic below expects 'pixel_data' to be the working buffer for this frame
-                self.internal_buffer = b'' # Temporarily clear, we will append to 'pixel_data' which acts as frame buffer
-
-                bytes_needed = pixel_data_size - len(pixel_data)
-
-                if bytes_needed > 0:
-                    if self.verbose: print(f"capture_frames: Getting {bytes_needed} more bytes for pixel data.")
-                    additional_pixel_data = self._get_data_from_queue(bytes_needed, remaining_time)
-                    if additional_pixel_data is None:
-                        if self.verbose: print("capture_frames: Not enough pixel data received or timeout.")
-                        break
-                    pixel_data += additional_pixel_data
-
-                # If we read too much, put it back
-                if len(pixel_data) > pixel_data_size:
-                    self.internal_buffer = pixel_data[pixel_data_size:] + self.internal_buffer
-                    pixel_data = pixel_data[:pixel_data_size]
-
-                if len(pixel_data) < pixel_data_size:
-                    if self.verbose: print(f"capture_frames: Incomplete pixel data. Expected {pixel_data_size}, got {len(pixel_data)}")
-                    self.frames_in_error += 1
-                    break # Incomplete frame
-
-                pixels = [(pixel_data[i], pixel_data[i+1], pixel_data[i+2]) for i in range(0, pixel_data_size, 3)]
-                frames.append({"width": width, "height": height, "pixels": pixels})
-                self.frames_captured += 1
-                if self.verbose: print(f"capture_frames: Frame {self.frames_captured} captured. Total frames in error: {self.frames_in_error}")
-
-                remaining_time = duration_seconds - (time.time() - start_time)
-                if remaining_time <= 0:
-                    if self.verbose: print("capture_frames: Duration timeout after frame capture.")
-                    break # Overall timeout
-
-                next_header_data, current_buffer = self._find_header(remaining_time)
-                if next_header_data is None:
-                    if self.verbose: print("capture_frames: Next header not found or timeout.")
-                    break
-
-                next_header = struct.unpack('>I', next_header_data[0:4])[0]
-                width, height = struct.unpack('<II', next_header_data[4:12])
-
-                if next_header != 0x44524C43:
-                    self.frames_in_error += 1
-                    if self.invalid_header_message_count < self.MAX_INVALID_HEADER_MESSAGES:
-                        if self.verbose: print(f"capture_frames: Invalid subsequent packet header: {next_header:08x}. Attempting to re-synchronize...")
-                        self.invalid_header_message_count += 1
-                    elif self.invalid_header_message_count == self.MAX_INVALID_HEADER_MESSAGES:
-                        if self.verbose: print(f"capture_frames: Too many invalid packet headers. Suppressing further messages.")
-                        self.invalid_header_message_count += 1
-
-                    remaining_time = duration_seconds - (time.time() - start_time)
-                    if remaining_time <= 0:
-                        if self.verbose: print("capture_frames: Duration timeout during re-sync attempt.")
-                        break # Overall timeout
-
-                    re_sync_header_data, current_buffer = self._find_header(remaining_time)
-                    if re_sync_header_data is None:
-                        if self.verbose: print("capture_frames: Re-synchronization failed: header not found or timeout.")
-                        break
-                    header = struct.unpack('>I', re_sync_header_data[0:4])[0]
-                    width, height = struct.unpack('<II', re_sync_header_data[4:12])
-                    if header != 0x44524C43:
-                        if self.verbose: print(f"capture_frames: Re-synchronization failed: {header:08x}")
-                        break
-                    num_leds = width * height
-                    pixel_data_size = num_leds * 3
-                    if self.verbose: print(f"capture_frames: Re-synchronized. New dimensions: {width}x{height}, pixel data size: {pixel_data_size}")
-
-            except Exception as e:
-                if self.verbose: print(f"capture_frames: Error during frame capture: {e}")
-                self.frames_in_error += 1
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 break
+            try:
+                chunk = self.data_queue.get(timeout=remaining)
+            except queue.Empty:
+                break
+            if chunk is None:
+                if self.internal_buffer:
+                    self.frames_in_error += 1
+                    self.internal_buffer = b""
+                break
+            self.internal_buffer += chunk
 
-        if self.verbose: print(f"capture_frames: Exiting. Total frames captured: {self.frames_captured}, Total frames in error: {self.frames_in_error}")
+        if self.verbose:
+            print(f"capture_frames: {len(frames)} frames captured, {self.frames_in_error} errors in total")
         return frames
+
 
 def create_animated_gif(frames, output_filename, frame_duration=100, scale=None, verbose=False):
     """
@@ -601,7 +437,7 @@ def create_contact_sheet(frames, output_filename, scale=None, verbose=False):
     sheet.save(sheet_filename)
     if verbose: print(f"create_contact_sheet: Saved contact sheet to {sheet_filename}")
 
-def live_view(host, layout="flat", verbose=False, gain=1.0, scale=None, mapping="row-major"):
+def live_view(host, layout="flat", verbose=False, gain=1.0, scale=None, mapping="row-major", rest_port=80):
     """
     Displays a live, real-time view of the device output.
     """
@@ -711,16 +547,16 @@ def live_view(host, layout="flat", verbose=False, gain=1.0, scale=None, mapping=
 
         # Auto-detect mapping if not specified
         if mapping == "auto":
-            stats = NightDriver(host).get_static_statistics() or {}
+            stats = NightDriver(host, port=rest_port).get_static_statistics() or {}
             output_driver = str(stats.get("ACTIVE_OUTPUT_DRIVER", "")).strip().lower()
             active_serpentine = bool(stats.get("ACTIVE_MATRIX_SERPENTINE", False))
 
             if output_driver == "hub75":
                 mapping = "row-major"
                 print("Auto-detected HUB75 output: using 'row-major' mapping.")
-            elif output_driver == "ws281x":
+            elif output_driver in ("ws281x", "apa102"):
                 mapping = "serpentine" if active_serpentine else "column-major"
-                print(f"Auto-detected WS281x output: using '{mapping}' mapping.")
+                print(f"Auto-detected {output_driver} output: using '{mapping}' mapping.")
             elif matrix_width == 48 and matrix_height == 16:
                 print("Auto-detected 48x16 matrix: using 'spectrum' mapping.")
                 mapping = "spectrum"
@@ -955,7 +791,7 @@ def main():
     parser.add_argument("--next", action="store_true", help="Switch to the next effect.")
     parser.add_argument("--prev", action="store_true", help="Switch to the previous effect.")
     parser.add_argument("--set-effect", type=str, metavar="EFFECT_ID", help="Set the current effect.")
-    parser.add_argument("--set-brightness", type=int, metavar="VALUE", help="Set the device brightness (0-255).")
+    parser.add_argument("--set-brightness", type=int, metavar="VALUE", help="Set raw brightness within the device's range (normally 13-255).")
     parser.add_argument("--capture", type=str, metavar="EFFECT_ID", help="Capture an effect and save it as a GIF.")
     parser.add_argument("--duration", type=int, default=5, metavar="SECONDS", help="Duration to capture the effect in seconds (default: 5).")
     parser.add_argument("--output", default="effect_capture.gif", metavar="FILENAME", help="Output filename for the captured GIF (default: effect_capture.gif).")
@@ -1034,6 +870,10 @@ def main():
         print("Switching to previous effect...")
         client.previous_effect()
 
+    if args.set_brightness is not None:
+        if client.set_settings({"brightness": args.set_brightness}) is None:
+            sys.exit(1)
+
     if args.set_effect is not None:
         idx = find_effect_index(args.set_effect)
         print(f"Setting effect to index {idx}...")
@@ -1098,7 +938,8 @@ def main():
                     captured_files.append(output_filename)
 
     if args.live_view:
-        live_view(args.host, args.hex_layout, verbose=args.verbose, gain=args.preview_gain, scale=args.scale, mapping=args.mapping)
+        live_view(args.host, args.hex_layout, verbose=args.verbose, gain=args.preview_gain, scale=args.scale,
+                  mapping=args.mapping, rest_port=args.rest_port)
 
     if args.backup:
         backup_configuration(client, args.backup)

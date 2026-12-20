@@ -124,22 +124,14 @@ while True:
 
     # Compose and send the PEAKDATA packet to be sent to the ESP32 NightDriverStrip instance
 
-    packed_data = struct.pack('f' * len(scaled_values), *scaled_values)
+    packed_data = struct.pack(f'<{len(scaled_values)}f', *scaled_values)
     command = 4
-    length32 = 4 * num_bands
-    seconds = int(time.time())
-    micros  = time.perf_counter() - seconds
-    
-    header1 = (command).to_bytes(2, byteorder='little')             # Offset 0, command16
-    header2 = (num_bands).to_bytes(2, byteorder='little')           # Offset 2, num_bands
-    header3 = (length32).to_bytes(4, byteorder='little')            # Offset 4, length32 
-    header4 = (seconds).to_bytes(8, byteorder='little')             # Offset 8, seconds
-    header5 = struct.pack('d', micros)                              # Offset 16, micros
-   
-    complete_packet = header1 + header2 + header3 + header4 + header5 + packed_data
+    seconds, micros = divmod(time.time_ns() // 1000, 1_000_000)
+    header = struct.pack('<HHIQQ', command, num_bands, len(packed_data), seconds, micros)
+    complete_packet = header + packed_data
 
     try:
-        sock.send(complete_packet)
+        sock.sendall(complete_packet)
     except socket.error as e:
         print("Socket error!");
         sock.close()

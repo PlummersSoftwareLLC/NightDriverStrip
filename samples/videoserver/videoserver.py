@@ -122,7 +122,7 @@ while True:
     compressed_packet = (0x44415645).to_bytes(4, byteorder='little') + compressedSizeData + expandedSizeData + reservedData + compressed_data
     
     try:
-        sock.send(complete_packet)
+        sock.sendall(compressed_packet if len(compressed_packet) < len(complete_packet) else complete_packet)
     except socket.error as e:
         print("Socket error!");
         sock.close()
