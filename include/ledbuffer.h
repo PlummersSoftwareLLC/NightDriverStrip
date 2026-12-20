@@ -50,6 +50,7 @@ class LEDBuffer
   private:
 
     allocated_unique_ptr<CRGB []> _leds;
+    size_t                   _capacity;
     uint32_t                 _pixelCount;
     uint64_t                 _timeStampMicroseconds;
     uint64_t                 _timeStampSeconds;

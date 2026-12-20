@@ -38,6 +38,7 @@
 #include "taskmgr.h"   // SOCKET_STACK_SIZE / SOCKET_PRIORITY / SOCKET_CORE
 #include "values.h"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstdio>
@@ -59,6 +60,19 @@ extern "C"
 
 namespace
 {
+    // On short strips a single spectrum can be larger than a full RGB
+    // frame. Audio-disabled builds still consume and skip peak packets.
+#if ENABLE_AUDIO
+    constexpr size_t kPeakBands = NUM_BANDS;
+#else
+    constexpr size_t kPeakBands = 64; // Largest spectrum sent by the bundled configurations.
+#endif
+    constexpr size_t kMaxExpandedSize = std::max<size_t>(MAXIMUM_PACKET_SIZE,
+        STANDARD_DATA_HEADER_SIZE + kPeakBands * sizeof(float));
+    // A zlib frame can grow slightly when the RGB data is incompressible.
+    // Include the outer header and leave room for zlib framing and blocks.
+    constexpr size_t kMaxWireSize = COMPRESSED_HEADER_SIZE + kMaxExpandedSize + 16 + kMaxExpandedSize / 1000;
+
     bool CheckedAdd(size_t left, size_t right, size_t& result)
     {
         if (left > std::numeric_limits<size_t>::max() - right)
@@ -78,15 +92,14 @@ SocketServer::SocketServer(int port, int numLeds) :
     _numLeds(numLeds),
     _cbReceived(0)
 {
-    _abOutputBuffer = make_unique_psram<uint8_t[]>(MAXIMUM_PACKET_SIZE + 1);                    // +1 for uzlib one byte overreach bug
+    _abOutputBuffer = make_unique_psram<uint8_t[]>(kMaxExpandedSize + 1); // Extra byte for uzlib.
     memset(&_address, 0, sizeof(_address));
 }
 
 // ITaskService hooks
 //
 // Start/Stop/IsRunning are inherited final from ITaskService; this class only
-// supplies the task config, the accept loop body, and the listening-socket
-// shutdown nudge that breaks accept() out of its blocking call.
+// supplies the task config, the accept loop body, and cleanup after exit.
 
 ITaskService::TaskConfig SocketServer::GetTaskConfig() const
 {
@@ -95,14 +108,13 @@ ITaskService::TaskConfig SocketServer::GetTaskConfig() const
         SOCKET_STACK_SIZE,
         SOCKET_PRIORITY,
         SOCKET_CORE,
-        1500   // Stop timeout: accept() can block for ~1s before returning EBADF.
+        4000   // Allow an in-flight read to reach its 3-second timeout.
     };
 }
 
-void SocketServer::OnBeforeWaitForStop()
+void SocketServer::OnAfterStop()
 {
-    // Closing the listening socket from this thread breaks the task out of
-    // any blocking accept/read call so it can see ShouldShutdown() promptly.
+    // Never free the receive buffer while the socket task is using it.
     release();
 }
 
@@ -117,59 +129,56 @@ void SocketServer::Run()
     {
         if (nd_network::IsWiFiConnected())
         {
-            release();
-            if (ShouldShutdown())
-                break;
-
             if (begin())
             {
                 ProcessIncomingConnectionsLoop();
+                release();
                 debugV("Socket connection closed.  Retrying...");
             }
             else
             {
                 debugE("Failed to start socket server, retrying in 5 seconds...");
-                delay(5000);
+                for (int i = 0; i < 50 && !ShouldShutdown(); ++i)
+                    delay(100);
+                continue;
             }
         }
-        delay(500);
+        if (!ShouldShutdown())
+            delay(500);
     }
-
-    // Drop the listening socket if Stop() didn't already, so we leave the
-    // service in a clean state regardless of which path we exited through.
-    release();
 }
 
 void SocketServer::release()
 {
     _pBuffer.reset();
-    // Atomic exchange: only the caller that observed a non-negative fd does
-    // the close(). The other (Run loop vs. OnBeforeWaitForStop) sees -1 and
-    // becomes a no-op, eliminating a double-close race.
-    int fd = _server_fd.exchange(-1);
-    if (fd >= 0)
-        close(fd);
+    _cbReceived = 0;
+    if (_client_fd >= 0)
+        close(_client_fd);
+    if (_server_fd >= 0)
+        close(_server_fd);
+    _client_fd = _server_fd = -1;
 }
 
 bool SocketServer::begin()
 {
-    _pBuffer = make_unique_psram<uint8_t[]>(MAXIMUM_PACKET_SIZE);
+    _pBuffer = make_unique_psram<uint8_t[]>(kMaxWireSize);
     _cbReceived = 0;
 
-    // Build the socket on a local fd and only publish it into the atomic
-    // _server_fd member after listen() succeeds. That keeps release() (which
-    // can run on a different thread via OnBeforeWaitForStop) from closing a
-    // half-configured descriptor or racing with bind/listen.
-
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    _server_fd = socket(AF_INET, SOCK_STREAM, 0);
+    const int fd = _server_fd;
     if (fd < 0)
     {
         debugE("socket error\n");
-        _pBuffer.reset();
+        release();
         return false;
     }
 
-    nd_network::SetSocketBlockingEnabled(fd, false);
+    if (!nd_network::SetSocketBlockingEnabled(fd, false))
+    {
+        debugE("Unable to make listening socket non-blocking");
+        release();
+        return false;
+    }
 
     // When an error occurs, and we close and reopen the port, we need to specify reuse flags
     // or it might be too soon to use the port again, since close doesn't actually close it
@@ -179,8 +188,7 @@ bool SocketServer::begin()
     if (setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)))
     {
         debugE("setsockopt SO_REUSEADDR failed on socket %d: %s (%d)", fd, strerror(errno), errno);
-        close(fd);
-        _pBuffer.reset();
+        release();
         return false;
     }
 
@@ -192,19 +200,16 @@ bool SocketServer::begin()
     if (bind(fd, (struct sockaddr *)&_address, sizeof(_address)) < 0)       // Bind socket to port
     {
         debugE("bind failed on port %d, socket %d: %s (%d)", _port, fd, strerror(errno), errno);
-        close(fd);
-        _pBuffer.reset();
+        release();
         return false;
     }
     if (listen(fd, 6) < 0)                                                  // Start listening for connections
     {
         debugE("listen failed on port %d, socket %d: %s (%d)", _port, fd, strerror(errno), errno);
-        close(fd);
-        _pBuffer.reset();
+        release();
         return false;
     }
 
-    _server_fd.store(fd);
     debugI("Socket server %d listening on port %d", fd, _port);
     return true;
 }
@@ -212,7 +217,6 @@ bool SocketServer::begin()
 void SocketServer::ResetReadBuffer()
 {
     _cbReceived = 0;
-    memset(_pBuffer.get(), 0, MAXIMUM_PACKET_SIZE);
 }
 
 // ReadUntilNBytesReceived
@@ -223,14 +227,11 @@ bool SocketServer::ReadUntilNBytesReceived(size_t socket, size_t cbNeeded)
 {
     if (cbNeeded <= _cbReceived)                            // If we already have that many bytes, we're already done
     {
-        debugV("Already had enough data to satisfy read: requested %d, had %d", cbNeeded, _cbReceived);
+        debugV("Already had enough data to satisfy read: requested %zu, had %zu", cbNeeded, _cbReceived.load());
         return true;
     }
 
-    // This test caps maximum packet size as a full buffer read of LED data.  If other packets wind up being longer,
-    // the buffer itself and this test might need to change
-
-    if (cbNeeded > MAXIMUM_PACKET_SIZE)
+    if (cbNeeded > kMaxWireSize)
     {
         debugE("Unexpected request for %d bytes in ReadUntilNBytesReceived\n", cbNeeded);
         return false;
@@ -238,21 +239,18 @@ bool SocketServer::ReadUntilNBytesReceived(size_t socket, size_t cbNeeded)
 
     do
     {
-        // If we're reading at a point in the buffer more than just the header, we're actually transferring data, so light up the LED
-
-        // Read data from the socket until we have _bcNeeded bytes in the buffer
-
+        const size_t offset = _cbReceived.load();
         int cbRead = 0;
         do
         {
-            cbRead = read(socket, (uint8_t *) _pBuffer.get() + _cbReceived, cbNeeded - _cbReceived);
+            if (ShouldShutdown())
+                return false;
+            cbRead = read(socket, _pBuffer.get() + offset, cbNeeded - offset);
         } while (cbRead < 0 && errno == EINTR);
-
-        // Restore the old state
 
         if (cbRead > 0)
         {
-            _cbReceived += cbRead;
+            _cbReceived = offset + cbRead;
         }
         else
         {
@@ -321,26 +319,21 @@ bool SocketServer::DecompressBuffer(const uint8_t * pBuffer, size_t cBuffer, uin
 
 bool SocketServer::ProcessIncomingConnectionsLoop()
 {
-    int listen_fd = _server_fd.load();
-    if (0 >= listen_fd)
+    const int listen_fd = _server_fd;
+    if (listen_fd < 0 || !_pBuffer)
     {
         debugE("No _server_fd, returning.");
         return false;
     }
 
-    int new_socket = -1;
-
     // Accept loop: wait for an incoming connection, sleeping between polls to avoid busy-spinning
     socklen_t addrlen = sizeof(_address);
-    while (new_socket < 0)
+    while (_client_fd < 0)
     {
-        // Re-read each iteration so a release() from another thread (Stop)
-        // is observed as -1 and we exit promptly via EBADF/-1 fall-through.
-        listen_fd = _server_fd.load();
-        if (listen_fd < 0)
+        if (ShouldShutdown())
             return false;
-        new_socket = accept(listen_fd, (struct sockaddr *)&_address, &addrlen);
-        if (new_socket < 0)
+        _client_fd = accept(listen_fd, (struct sockaddr *)&_address, &addrlen);
+        if (_client_fd < 0)
         {
             if (errno == EAGAIN || errno == EWOULDBLOCK)
             {
@@ -352,52 +345,28 @@ bool SocketServer::ProcessIncomingConnectionsLoop()
         }
     }
 
-    // Report where this connection is coming from
-
-    struct sockaddr_in addr;
-    socklen_t addr_size = sizeof(struct sockaddr_in);
-    if (0 != getpeername(new_socket, (struct sockaddr *)&addr, &addr_size))
-    {
-        close(new_socket);
-        ResetReadBuffer();
-        return false;
-    }
-
-    debugV("Incoming connection from: %s", inet_ntoa(addr.sin_addr));
+    const int new_socket = _client_fd;
+    debugV("Incoming connection from: %s", inet_ntoa(_address.sin_addr));
 
     // Set a timeout of 3 seconds on the socket so we don't permanently hang on a corrupt or partial packet
 
     struct timeval to;
     to.tv_sec = 3;
     to.tv_usec = 0;
-    if (setsockopt(new_socket,SOL_SOCKET,SO_RCVTIMEO,&to,sizeof(to)) < 0)
+    if (!nd_network::SetSocketBlockingEnabled(new_socket, true) ||
+        setsockopt(new_socket, SOL_SOCKET, SO_RCVTIMEO, &to, sizeof(to)) < 0)
     {
         debugE("Unable to set read timeout on socket!");
-        close(new_socket);
-        ResetReadBuffer();
         return false;
     }
 
-    if (_pBuffer == nullptr)
-    {
-        debugE("Buffer not allocated!");
-        close(new_socket);
-        ResetReadBuffer();
-        return false;
-    }
-
-    // Ensure the new_socket is valid
-    if (new_socket < 0) {
-        debugE("Invalid socket!");
-        ResetReadBuffer();
-        return false;
-    }
-
-    do
+    SocketResponse response{};
+    size_t responseOffset = 0;
+    while (!ShouldShutdown())
     {
         bool bSendResponsePacket = false;
 
-            // Read until we have at least enough for the data header
+        // Read until we have at least enough for the data header
 
         if (false == ReadUntilNBytesReceived(new_socket, STANDARD_DATA_HEADER_SIZE))
         {
@@ -417,17 +386,14 @@ bool SocketServer::ProcessIncomingConnectionsLoop()
 
             size_t compressedPacketSize = 0;
             if (!CheckedAdd(COMPRESSED_HEADER_SIZE, compressedSize, compressedPacketSize) ||
-                compressedPacketSize > MAXIMUM_PACKET_SIZE ||
-                expandedSize > MAXIMUM_PACKET_SIZE)
+                compressedPacketSize > kMaxWireSize ||
+                expandedSize < STANDARD_DATA_HEADER_SIZE || expandedSize > kMaxExpandedSize)
             {
-                debugE("Compressed packet sizes are invalid: compressed=%lu expanded=%lu max=%lu",
-                       (unsigned long)compressedSize, (unsigned long)expandedSize, (unsigned long)MAXIMUM_PACKET_SIZE);
+                debugE("Compressed packet sizes are invalid: compressed=%lu expanded=%lu",
+                       (unsigned long)compressedSize, (unsigned long)expandedSize);
                 break;
             }
 
-            // Check addition before ReadUntilNBytesReceived; an overflowed
-            // header+payload size can wrap back below MAXIMUM_PACKET_SIZE and
-            // make the socket reader under-read a malformed packet.
             if (false == ReadUntilNBytesReceived(new_socket, compressedPacketSize))
             {
                 debugE("Could not read compressed data from stream\n");
@@ -440,9 +406,9 @@ bool SocketServer::ProcessIncomingConnectionsLoop()
             // one big read one time would work best, and we use that to copy it to a regular RAM buffer.
 
             #if USE_PSRAM
-                auto _abTempBuffer = make_unique_internal<uint8_t[]>(MAXIMUM_PACKET_SIZE + 1);    // Plus one for uzlib buffer overreach bug
-                memcpy(_abTempBuffer.get(), _pBuffer.get(), MAXIMUM_PACKET_SIZE);
-                auto pSourceBuffer = &_abTempBuffer[COMPRESSED_HEADER_SIZE];
+                auto _abTempBuffer = make_unique_internal<uint8_t[]>(compressedSize + 1);
+                memcpy(_abTempBuffer.get(), &_pBuffer[COMPRESSED_HEADER_SIZE], compressedSize);
+                auto pSourceBuffer = _abTempBuffer.get();
             #else
                 auto pSourceBuffer = &_pBuffer[COMPRESSED_HEADER_SIZE];
             #endif
@@ -459,7 +425,6 @@ bool SocketServer::ProcessIncomingConnectionsLoop()
                 break;
 
             }
-            ResetReadBuffer();
             bSendResponsePacket = true;
         }
         else
@@ -481,7 +446,7 @@ bool SocketServer::ProcessIncomingConnectionsLoop()
                     debugV("PeakData Header: numbands=%u, length=%lu, seconds=%llu, micro=%llu", numbands, (unsigned long)length32, seconds, micros);
 
                     if (!CheckedStandardPacketSize(length32, sizeof(uint8_t), totalExpected) ||
-                        totalExpected > MAXIMUM_PACKET_SIZE ||
+                        totalExpected > kMaxExpandedSize ||
                         numbands != NUM_BANDS)
                     {
                         debugE("Invalid peak data packet: bands=%u length=%lu total=%zu",
@@ -512,7 +477,7 @@ bool SocketServer::ProcessIncomingConnectionsLoop()
                     uint32_t length32  = DWORDFromMemory(&_pBuffer.get()[4]);
                     size_t totalExpected = 0;
                     if (!CheckedStandardPacketSize(length32, sizeof(uint8_t), totalExpected) ||
-                        totalExpected > MAXIMUM_PACKET_SIZE)
+                        totalExpected > kMaxExpandedSize)
                     {
                         debugE("Audio disabled, invalid PEAKDATA payload length %lu", (unsigned long)length32);
                         break;
@@ -524,8 +489,6 @@ bool SocketServer::ProcessIncomingConnectionsLoop()
                     }
                     debugV("Audio disabled; skipped PEAKDATA payload (%zu bytes)", (size_t)totalExpected);
                 #endif
-                ResetReadBuffer();
-
             }
             else if (command16 == WIFI_COMMAND_PIXELDATA64)
             {
@@ -563,8 +526,6 @@ bool SocketServer::ProcessIncomingConnectionsLoop()
 
                 // Consume the data by resetting the buffer
                 debugV("Consuming the data as WIFI_COMMAND_PIXELDATA64 by setting _cbReceived to from %zu down 0.", (size_t)_cbReceived);
-                ResetReadBuffer();
-
                 bSendResponsePacket = true;
             }
             else
@@ -582,36 +543,52 @@ bool SocketServer::ProcessIncomingConnectionsLoop()
         {
             static uint64_t sequence = 0;
 
-            debugV("Sending Response Packet from Socket Server");
-            auto& bufferManager = g_ptrSystem->GetBufferManagers()[0];
+            if (responseOffset == 0)
+            {
+                const auto rssi = nd_network::GetWiFiRSSI();
+                std::lock_guard guard(g_buffer_mutex);
+                const auto& bufferManager = g_ptrSystem->GetBufferManagers()[0];
+                response = {
+                    .size         = sizeof(SocketResponse),
+                    .sequence     = sequence,
+                    .flashVersion = FLASH_VERSION,
+                    .currentClock = g_Values.AppTime.CurrentTime(),
+                    .oldestPacket = bufferManager.AgeOfOldestBuffer(),
+                    .newestPacket = bufferManager.AgeOfNewestBuffer(),
+                    .brightness   = g_Values.Brite,
+                    .wifiSignal   = static_cast<float>(rssi),
+                    .bufferSize   = static_cast<uint32_t>(bufferManager.BufferCount()),
+                    .bufferPos    = static_cast<uint32_t>(bufferManager.Depth()),
+                    .fpsDrawing   = g_Values.FPS,
+                    .watts        = g_Values.Watts
+                };
+            }
+            ++sequence;
 
-            std::lock_guard guard(g_buffer_mutex);
-            SocketResponse response = {
-                                        .size = sizeof(SocketResponse),
-                                        .sequence     = sequence++,
-                                        .flashVersion = FLASH_VERSION,
-                                        .currentClock = g_Values.AppTime.CurrentTime(),
-                                        .oldestPacket = bufferManager.AgeOfOldestBuffer(),
-                                        .newestPacket = bufferManager.AgeOfNewestBuffer(),
-                                        .brightness   = g_Values.Brite,
-                                        .wifiSignal   = (float) nd_network::GetWiFiRSSI(),
-                                        .bufferSize   = bufferManager.BufferCount(),
-                                        .bufferPos    = bufferManager.Depth(),
-                                        .fpsDrawing   = g_Values.FPS,
-                                        .watts        = g_Values.Watts
-                                    };
-
-            // I dont think this is fatal, and doesn't affect the read buffer, so content to ignore for now if it happens
-            if (sizeof(response) != write(new_socket, &response, sizeof(response)))
+            // Some senders never read telemetry. Skip whole responses under
+            // backpressure, but always finish a partial one before replacing it.
+            const auto* bytes = reinterpret_cast<const uint8_t*>(&response);
+            while (responseOffset < sizeof(response) && !ShouldShutdown())
+            {
+                const ssize_t sent = send(new_socket, bytes + responseOffset, sizeof(response) - responseOffset, MSG_DONTWAIT);
+                if (sent > 0)
+                {
+                    responseOffset += sent;
+                    continue;
+                }
+                if (sent < 0 && errno == EINTR)
+                    continue;
+                if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                    break;
                 debugE("Unable to send response back to server.");
+                return false;
+            }
+            if (responseOffset == sizeof(response))
+                responseOffset = 0;
         }
 
         delay(1);
-
-    } while (true);
-
-    close(new_socket);
-    ResetReadBuffer();
+    }
     return false;
 }
 

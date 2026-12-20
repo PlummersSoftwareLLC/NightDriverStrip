@@ -169,9 +169,11 @@ DeviceConfig::DeviceConfig()
     runtimeOutputs.clockPins = GetCompiledAPA102ClockPins();
     runtimeOutputs.colorOrder = GetCompiledWS281xColorOrder();
 
-    writerIndex = g_ptrSystem->GetJSONWriter().RegisterWriter(
-        [this] { assert(SaveToJSONFile(DEVICE_CONFIG_FILE, *this)); }
-    );
+    writerIndex = g_ptrSystem->GetJSONWriter().RegisterWriter([this]
+    {
+        if (!SaveToJSONFile(DEVICE_CONFIG_FILE, *this))
+            debugE("Failed to save device settings to %s", DEVICE_CONFIG_FILE);
+    });
 
     auto jsonDoc = CreateJsonDocument();
 
@@ -346,8 +348,8 @@ bool DeviceConfig::DeserializeFromJSON(const JsonObjectConst& jsonObject, bool s
         auto pinArray = jsonObject[WS281xPinsTag].as<JsonArrayConst>();
         for (size_t i = 0; i < updated.outputs.outputPins.size() && i < pinArray.size(); ++i)
         {
-            if (pinArray[i].is<int>())
-                updated.outputs.outputPins[i] = pinArray[i].as<int>();
+            if (pinArray[i].is<int8_t>())
+                updated.outputs.outputPins[i] = pinArray[i].as<int8_t>();
         }
     }
 
@@ -356,8 +358,8 @@ bool DeviceConfig::DeserializeFromJSON(const JsonObjectConst& jsonObject, bool s
         auto pinArray = jsonObject[APA102ClockPinsTag].as<JsonArrayConst>();
         for (size_t i = 0; i < updated.outputs.clockPins.size() && i < pinArray.size(); ++i)
         {
-            if (pinArray[i].is<int>())
-                updated.outputs.clockPins[i] = pinArray[i].as<int>();
+            if (pinArray[i].is<int8_t>())
+                updated.outputs.clockPins[i] = pinArray[i].as<int8_t>();
         }
     }
 

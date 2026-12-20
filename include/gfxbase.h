@@ -320,13 +320,13 @@ public:
     {
         if (_serpentine && (x & 0x01))
         {
-            // Odd rows run backwards
-            uint8_t reverseY = (_height - 1) - y;
+            // Odd columns run backwards, including on matrices taller than 256.
+            const size_t reverseY = (_height - 1) - y;
             return (x * _height) + reverseY;
         }
         else
         {
-            // Even rows run forwards
+            // Even columns run forwards
             return (x * _height) + y;
         }
     }

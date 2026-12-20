@@ -96,7 +96,7 @@ def send_video_data(stream):
         compressed_packet = compress_packet(complete_packet)
 
         try:
-            sock.send(compressed_packet)
+            sock.sendall(compressed_packet if len(compressed_packet) < len(complete_packet) else complete_packet)
         except socket.error:
             print("Socket error!")
             sock.close()

@@ -44,9 +44,7 @@
 #define COMPRESSED_HEADER_SIZE      16                                             // Size of the header for compressed data
 #define LED_DATA_SIZE               sizeof(CRGB)                                   // Data size of an LED (24 bits or 3 bytes)
 
-// We allocate whatever the max packet is, and use it to validate incoming packets, so right now it's set to the maximum
-// LED data packet you could have (header plus 3 RGBs per NUM_LED)
-
+// Upper bound for uncompressed LED packets. Audio and compressed frames have separate limits.
 #define MAXIMUM_PACKET_SIZE (STANDARD_DATA_HEADER_SIZE + LED_DATA_SIZE * NUM_LEDS) // Header plus 24 bits per actual LED
 #define COMPRESSED_HEADER (0x44415645)                                             // ASCII "DAVE" as header
 
@@ -111,20 +109,16 @@ private:
     int                         _port;
     int                         _numLeds;
 
-    // Listening socket fd. atomic<int> because release() can be invoked from
-    // both the SocketServer task (Run/begin failure paths) and from the
-    // service-stop path (OnBeforeWaitForStop, called on the caller's thread).
-    // Using atomic exchange ensures only one of those callers actually
-    // close()s the descriptor; the other observes -1 and is a no-op.
-    
-    std::atomic<int>            _server_fd{-1};
+    // The worker owns the descriptors and receive buffer until it exits.
+    int                         _server_fd = -1;
+    int                         _client_fd = -1;
     struct sockaddr_in          _address;
     allocated_unique_ptr<uint8_t []> _pBuffer;
     allocated_unique_ptr<uint8_t []> _abOutputBuffer;
 
 public:
 
-    size_t                      _cbReceived;
+    std::atomic<size_t>         _cbReceived;
 
     SocketServer(int port, int numLeds);
     ~SocketServer() override { Stop(); }
@@ -142,7 +136,7 @@ public:
     // ITaskService hooks
     TaskConfig GetTaskConfig() const override;
     void Run() override;
-    void OnBeforeWaitForStop() override;
+    void OnAfterStop() override;
 
   public:
 

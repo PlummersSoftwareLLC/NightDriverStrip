@@ -206,12 +206,9 @@ def restore_shape(device: Device, shape: Shape) -> None:
         if response.status_code == 200:
             wait_for_live_shape(device, shape, attempts=40, delay_seconds=0.5)
             return
-        print(
-            f"Warning: restore retry returned HTTP {response.status_code}: {response.text}",
-            file=sys.stderr,
-        )
+        fail(f"Restore retry returned HTTP {response.status_code}: {response.text}")
     except requests.exceptions.RequestException as exc:
-        print(f"Warning: restore retry failed: {exc}", file=sys.stderr)
+        fail(f"Restore retry failed: {exc}")
 
 
 def verify_settings(device: Device, shape: Shape) -> None:
@@ -241,7 +238,23 @@ def verify_invalid_area(device: Device, max_leds: int) -> None:
         {"topology": {"width": invalid.width, "height": invalid.height}},
     )
     expect(response.status_code == 400, f"Expected invalid topology {invalid.label()} to be rejected with HTTP 400")
-    expect("recompile needed" in response.text.lower(), "Expected invalid-area rejection to mention 'recompile needed'")
+    message = response.text.lower()
+    expect("compiled for" in message or "recompile needed" in message or "width is too large" in message,
+           f"Unexpected invalid-area rejection: {response.text}")
+
+
+def verify_numeric_validation(device: Device, settings: dict) -> None:
+    # Use values which would wrap back to the original hardware settings if
+    # truncated, so running this check on older firmware cannot change pins.
+    pin = int(settings["outputs"]["ws281x"]["pins"][0])
+    response = device.post_json("/api/v1/settings", {"outputs": {"ws281x": {"pins": [pin + 256]}}})
+    expect(response.status_code == 400, "Expected out-of-range GPIO to be rejected")
+
+    width = int(settings["topology"]["width"])
+    response = device.post_form("/settings", {"matrixWidth": width + 65536})
+    expect(response.status_code == 400, "Expected out-of-range matrix width to be rejected")
+    response = device.post_form("/settings/validated", {"brightness": "invalid"})
+    expect(response.status_code == 400, "Expected invalid brightness to be rejected")
 
 
 def verify_driver_mismatch(device: Device, compiled_driver: str) -> None:
@@ -266,7 +279,6 @@ def main() -> int:
 
     schema = device.get_json("/api/v1/settings/schema")
     settings = device.get_json("/api/v1/settings")
-    statistics = device.get_json("/statistics")
 
     compiled_driver = str(schema["outputs"]["compiledDriver"])
     expect(compiled_driver == "ws281x", f"This smoke test currently targets WS281x devices, got compiled driver '{compiled_driver}'")
@@ -280,7 +292,6 @@ def main() -> int:
     compiled_max_leds = int(schema["topology"]["compiledMaxLEDs"])
     compiled_nominal_width = int(schema["topology"]["compiledNominalWidth"])
     compiled_nominal_height = int(schema["topology"]["compiledNominalHeight"])
-    compiled_topology = Shape(compiled_nominal_width, compiled_nominal_height)
 
     print(
         "Compiled capacity:",
@@ -306,6 +317,9 @@ def main() -> int:
         print("Verifying driver mismatch rejection")
         verify_driver_mismatch(device, compiled_driver)
 
+        print("Verifying numeric setting validation")
+        verify_numeric_validation(device, device.get_json("/api/v1/settings"))
+
         # Final consistency check after invalid requests.
         last_applied = shapes[-1] if shapes else original
         verify_settings(device, last_applied)
@@ -328,8 +342,8 @@ def main() -> int:
         return 0
     finally:
         if not args.keep:
-            print(f"Restoring compiled topology: {compiled_topology.label()}")
-            restore_shape(device, compiled_topology)
+            print(f"Restoring original topology: {original.label()}")
+            restore_shape(device, original)
 
 
 if __name__ == "__main__":

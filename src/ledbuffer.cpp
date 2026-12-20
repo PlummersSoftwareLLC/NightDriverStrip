@@ -3,6 +3,7 @@
 #include "ledbuffer.h"
 #include "values.h"
 
+#include <algorithm>
 #include <limits>
 
 // LEDBuffer
@@ -13,11 +14,12 @@
 
 LEDBuffer::LEDBuffer(std::shared_ptr<GFXBase> pStrand) :
              _pStrand(std::move(pStrand)),
+             _capacity(_pStrand->GetLEDCount()),
              _pixelCount(0),
              _timeStampMicroseconds(0),
              _timeStampSeconds(0)
 {
-    _leds = make_unique_psram<CRGB[]>(_pStrand->GetLEDCount());
+    _leds = make_unique_psram<CRGB[]>(_capacity);
 }
 
 uint64_t LEDBuffer::Seconds()      const  { return _timeStampSeconds;      }
@@ -100,14 +102,14 @@ bool LEDBuffer::ValidateWirePayload(const uint8_t* payloadData,
 
 bool LEDBuffer::UpdateFromWire(const uint8_t* payloadData, size_t payloadLength)
 {
-    if (!_pStrand)
+    if (!_pStrand || _pStrand->GetLEDCount() != _capacity)
     {
-        debugW("No strand attached to LED buffer");
+        debugW("LED buffer does not match the active strand");
         return false;
     }
 
     size_t payloadBytes = 0;
-    if (!ValidateWirePayload(payloadData, payloadLength, _pStrand->GetLEDCount(), &payloadBytes))
+    if (!ValidateWirePayload(payloadData, payloadLength, _capacity, &payloadBytes))
         return false;
 
     uint16_t command16 = WORDFromMemory(&payloadData[0]);
@@ -140,23 +142,35 @@ void LEDBuffer::DrawBuffer()
 {
     _timeStampMicroseconds = 0;
     _timeStampSeconds      = 0;
+
+    // Another channel's resize can fail after our strand has changed but
+    // before its queue is reconfigured. Do not copy across different sizes.
+    if (!_pStrand || _pStrand->GetLEDCount() != _capacity)
+    {
+        _pixelCount = 0;
+        return;
+    }
+
+    // fillLeds reads a whole logical frame. Pad short packets before mapping
+    // coordinates so a reused slot cannot show pixels from an older frame.
+    std::fill_n(_leds.get() + _pixelCount, _capacity - _pixelCount, CRGB::Black);
+    if (_pStrand->whites)
+        std::fill_n(_pStrand->whites, _capacity, CRGBW{});
     _pStrand->fillLeds(_leds.get());
 }
 
 void LEDBuffer::Reconfigure(std::shared_ptr<GFXBase> pStrand)
 {
     const auto nextLedCount = pStrand ? pStrand->GetLEDCount() : 0;
-    const auto currentLedCount = _pStrand ? _pStrand->GetLEDCount() : 0;
-
-    _pStrand = std::move(pStrand);
-
-    // Pin/color-order changes should not churn every buffered frame. Only reallocate when the
-    // actual LED count changes; otherwise just retarget the buffer to the new strand config.
-    if (nextLedCount != currentLedCount)
+    // The existing strand may already have been resized in place. Compare
+    // against the allocation, and only commit the new size after success.
+    if (nextLedCount != _capacity)
     {
         _leds = make_unique_psram<CRGB[]>(nextLedCount);
+        _capacity = nextLedCount;
     }
 
+    _pStrand = std::move(pStrand);
     _pixelCount = 0;
     _timeStampMicroseconds = 0;
     _timeStampSeconds = 0;
@@ -186,25 +200,13 @@ LEDBufferManager::LEDBufferManager(uint32_t cBuffers, const std::shared_ptr<GFXB
 double LEDBufferManager::AgeOfOldestBuffer() const
 {
     auto pOldest = PeekOldestBuffer();
-    if (pOldest) {
-        return (pOldest->Seconds() + pOldest->MicroSeconds() / (float)MICROS_PER_SECOND) - g_Values.AppTime.CurrentTime();
-    }
-    else
-    {
-        return 0.0;
-    }
+    return pOldest ? pOldest->TimeTillDue() : 0.0;
 }
 
 double LEDBufferManager::AgeOfNewestBuffer() const
 {
     auto pNewest = PeekNewestBuffer();
-    if (pNewest) {
-        return (pNewest->Seconds() + pNewest->MicroSeconds() / (float)MICROS_PER_SECOND) - g_Values.AppTime.CurrentTime();
-    }
-    else
-    {
-        return 0.0;
-    }
+    return pNewest ? pNewest->TimeTillDue() : 0.0;
 }
 
 // BufferCount
@@ -308,15 +310,14 @@ std::shared_ptr<LEDBuffer> LEDBufferManager::PeekOldestBuffer() const
 
 void LEDBufferManager::Reconfigure(const std::shared_ptr<GFXBase>& pGFX)
 {
-    // Runtime topology changes should not leave stale-sized WiFi buffers behind. Resetting the circular
-    // queue here makes the active transport size match the active graphics context immediately.
-    for (auto& buffer : *_ppBuffers)
-        buffer->Reconfigure(pGFX);
-
+    // Discard stale frames even if a later allocation fails during resize.
     _iNextBuffer = 0;
     _iLastBuffer = 0;
     _cQueuedBuffers = 0;
     _pLastBufferAdded.reset();
+
+    for (auto& buffer : *_ppBuffers)
+        buffer->Reconfigure(pGFX);
 }
 
 // operator[]

@@ -44,8 +44,10 @@
 #if ENABLE_WEBSERVER
 
 #include <atomic>
+#include <charconv>
+#include <cctype>
 #include <ESPAsyncWebServer.h>
-#include <map>
+#include <optional>
 
 #include "deviceconfig.h"
 #include "iservice.h"
@@ -79,9 +81,6 @@ class CWebServer : public IService
     template<typename Tv>
     using ValueSetter = std::function<bool(Tv)>;
 
-    // Value validating function type, as used by DeviceConfig (and possible others)
-    using ValueValidator = std::function<SuccessResultWithMessage(const String&)>;
-
     // Device stats that don't change after startup
     struct StaticStatistics
     {
@@ -112,11 +111,6 @@ class CWebServer : public IService
     std::vector<SettingSpec, psram_allocator<SettingSpec>> _mySettingSpecs;
     std::vector<std::reference_wrapper<SettingSpec>> _deviceSettingSpecs;
     String _deviceSettingSpecsJson;
-    // Per-channel pin specs synthesized at first /settings/specs request from
-    // the compiled channel maximum, with stable backing storage for the
-    // const char* fields they hold.
-
-    const std::map<String, ValueValidator> _settingValidators;
 
     AsyncWebServer _server;
     StaticStatistics _staticStats;
@@ -132,6 +126,31 @@ class CWebServer : public IService
     std::atomic<bool> _everStarted{false};
 
     // Helper functions/templates
+
+    // Keep legacy whitespace and leading '+' support, but do not accept
+    // partial numbers, overflow or failed conversions as index zero.
+    template<typename T>
+    static std::optional<T> ParseInteger(const String& text)
+    {
+        const char* first = text.c_str();
+        const char* last = first + text.length();
+        while (first != last && std::isspace(static_cast<unsigned char>(*first)))
+            ++first;
+        while (first != last && std::isspace(static_cast<unsigned char>(last[-1])))
+            --last;
+        if (first != last && *first == '+')
+        {
+            ++first;
+            if (first == last || *first == '-')
+                return std::nullopt;
+        }
+
+        T value;
+        const auto result = std::from_chars(first, last, value);
+        if (result.ec != std::errc{} || result.ptr != last)
+            return std::nullopt;
+        return value;
+    }
 
     // Convert param value to a specific type and forward it to a setter function that expects that type as an argument
     template<typename Tv>

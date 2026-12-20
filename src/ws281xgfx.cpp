@@ -173,39 +173,15 @@ std::mutex& WS281xGFX::TransportMutex()
 // allocation above PSRAM_DEFAULT_THRESHOLD) breaks every frame write with
 // "rmt: Using buffer allocated from psram" / ESP_ERR_INVALID_ARG.
 
-static CRGB* AllocLedBuffer(size_t count)
-{
-    void* mem = heap_caps_malloc(count * sizeof(CRGB),
-                                 MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!mem)
-        throw std::runtime_error("Unable to allocate DMA-capable LED buffer in WS281xGFX");
-    memset(mem, 0, count * sizeof(CRGB));
-    return static_cast<CRGB*>(mem);
-}
-
-#if defined(USE_SK6812) && USE_SK6812
-// The whites plane is consumed by PixelFormat::Pack at frame-build time
-// but never DMA'd directly, so we don't need DMA-capable memory. Pinning
-// it to internal RAM still keeps the per-frame access path off PSRAM,
-// which matters under the project's PSRAM-default allocator policy.
-static CRGBW* AllocWhitesBuffer(size_t count)
-{
-    void* mem = heap_caps_malloc(count * sizeof(CRGBW),
-                                 MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
-    if (!mem)
-        throw std::runtime_error("Unable to allocate whites plane in WS281xGFX");
-    memset(mem, 0, count * sizeof(CRGBW));
-    return static_cast<CRGBW*>(mem);
-}
-#endif
-
 WS281xGFX::WS281xGFX(size_t w, size_t h) : GFXBase(w, h)
 {
     debugV("Creating Device of size %zu x %zu", w, h);
-    leds = AllocLedBuffer(w * h);
+    auto pixels = make_unique_dma<CRGB[]>(w * h);
     #if defined(USE_SK6812) && USE_SK6812
-        whites = AllocWhitesBuffer(w * h);
+        // The whites plane is read by PixelFormat::Pack and never DMA'd.
+        whites = make_unique_internal<CRGBW[]>(w * h).release();
     #endif
+    leds = pixels.release();
 }
 
 WS281xGFX::~WS281xGFX()
@@ -224,31 +200,29 @@ WS281xGFX::~WS281xGFX()
 void WS281xGFX::ConfigureTopology(size_t width, size_t height, bool serpentine)
 {
     const auto newLEDCount = width * height;
-    if (newLEDCount != GetLEDCount())
+    if (newLEDCount == GetLEDCount())
     {
-        CRGB* newPixels = AllocLedBuffer(newLEDCount);
-
-        if (leds)
-        {
-            memcpy(newPixels, leds, std::min(GetLEDCount(), newLEDCount) * sizeof(CRGB));
-            heap_caps_free(leds);
-        }
-
-        leds = newPixels;
-
-        #if defined(USE_SK6812) && USE_SK6812
-            CRGBW* newWhites = AllocWhitesBuffer(newLEDCount);
-            if (whites)
-            {
-                memcpy(newWhites, whites,
-                       std::min(GetLEDCount(), newLEDCount) * sizeof(CRGBW));
-                heap_caps_free(whites);
-            }
-            whites = newWhites;
-        #endif
+        GFXBase::ConfigureTopology(width, height, serpentine);
+        return;
     }
 
+    // Keep both old planes valid until all allocations (including any boids
+    // in the base class) succeed. The caller can then roll back on bad_alloc.
+    const size_t keep = std::min(GetLEDCount(), newLEDCount);
+    auto newPixels = make_unique_dma<CRGB[]>(newLEDCount);
+    std::copy_n(leds, keep, newPixels.get());
+    #if defined(USE_SK6812) && USE_SK6812
+        auto newWhites = make_unique_internal<CRGBW[]>(newLEDCount);
+        std::copy_n(whites, keep, newWhites.get());
+    #endif
+
     GFXBase::ConfigureTopology(width, height, serpentine);
+    heap_caps_free(leds);
+    leds = newPixels.release();
+    #if defined(USE_SK6812) && USE_SK6812
+        heap_caps_free(whites);
+        whites = newWhites.release();
+    #endif
 }
 
 void WS281xGFX::InitializeHardware(std::vector<std::shared_ptr<GFXBase>>& devices)
@@ -281,11 +255,13 @@ void WS281xGFX::InitializeHardware(std::vector<std::shared_ptr<GFXBase>>& device
 
 // PostProcessFrame
 //
-// PostProcessFrame sends the data to the LED strip.  If it's fewer than the size of the strip, we only send that many.
+// WiFiDraw counts pixels across channels. Each received frame is already padded
+// before XY mapping, so trimming physical indices here would erase mapped pixels
+// and truncate other channels that did not receive a packet.
 
 void WS281xGFX::PostProcessFrame(size_t localPixelsDrawn, size_t wifiPixelsDrawn)
 {
-    auto pixelsDrawn = wifiPixelsDrawn > 0 ? wifiPixelsDrawn : localPixelsDrawn;
+    const auto pixelsDrawn = wifiPixelsDrawn > 0 ? GetLEDCount() : localPixelsDrawn;
 
     // If we drew no pixels, there's nothing to post process
     if (pixelsDrawn == 0)

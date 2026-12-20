@@ -143,7 +143,7 @@ const std::vector<std::reference_wrapper<SettingSpec>>& DeviceConfig::GetSetting
         settingSpecs.push_back(SettingSpec::Validate(SettingSpec{
             .Name           = AudioInputPinTag,
             .FriendlyName   = "Audio input pin",
-            .Description    = "External microphone input pin. This is boot-applied today because the audio task still owns the active DMA/I2S handles once sampling starts.",
+            .Description    = "External microphone input GPIO. On configurable I2S builds, use -1 to disable microphone sampling.",
             .Type           = SettingSpec::SettingType::Integer,
             .HasValidation  = true,
             .MinimumValue   = -1.0,
