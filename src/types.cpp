@@ -32,6 +32,7 @@
 #include "types.h"
 
 #include <cassert>
+#include <cmath>
 #include <sys/time.h>
 
 // AppTime
@@ -85,9 +86,14 @@ double CAppTime::TimeFromTimeval(const timeval & tv)
 
 timeval CAppTime::TimevalFromTime(double t)
 {
-    timeval tv;
-    tv.tv_sec = (long)t;
-    tv.tv_usec = t - tv.tv_sec;
+    timeval tv{};
+    tv.tv_sec = static_cast<time_t>(std::floor(t));
+    tv.tv_usec = std::lround((t - tv.tv_sec) * MICROS_PER_SECOND);
+    if (tv.tv_usec == MICROS_PER_SECOND)
+    {
+        ++tv.tv_sec;
+        tv.tv_usec = 0;
+    }
     return tv;
 }
 

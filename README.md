@@ -365,8 +365,8 @@ Write something simple to send color data to the socket. The format is very basi
 | 2, 3    | ChannelID | _(Set it to 1 for single channel, though 0 works too for historical reasons)_ |
 | 4 - 7   | Length    | _(Number of 24-bit `PIXELS` being set)_                                       |
 | 8 - 15  | Seconds   | _(Set it to 0)_                                                               |
-| 16 - 24 | Micros    | _(Set it to 0)_                                                               |
-| 25+     | RGB       | _(24-bit RGB color data, one per `PIXEL` specified in Length above)_          |
+| 16 - 23 | Micros    | _(Set it to 0)_                                                               |
+| 24+     | RGB       | _(24-bit RGB color data, one per `PIXEL` specified in Length above)_          |
 
 If built with `ENABLE_WIFI` and `INCOMING_WIFI_ENABLED`, if the chip is able to get a WiFi connection and DHCP address it will open a socket on port 49152 and wait for packets formed as described above.
 

@@ -692,7 +692,7 @@ namespace nd_network
         #endif
 
         #if INCOMING_WIFI_ENABLED
-        DebugCLI::cli_printf("Socket Buffer _cbReceived: %zu", g_ptrSystem->GetSocketServer()._cbReceived);
+        DebugCLI::cli_printf("Socket Buffer _cbReceived: %zu", g_ptrSystem->GetSocketServer()._cbReceived.load());
         #endif
     }
 
@@ -1108,10 +1108,6 @@ void IRAM_ATTR ColorStreamerService::Run()
         if (socket < 0)
             socket = _viewer.CheckForConnection();
 
-        auto& graphics = effectManager.g();
-        auto leds = graphics.leds;
-        const auto activeLEDCount = graphics.GetLEDCount();
-
 #if COLORDATA_WEB_SOCKET_ENABLED
         wsListenersPresent = webSocketServer && webSocketServer->HaveColorDataClients();
 #else
@@ -1120,15 +1116,27 @@ void IRAM_ATTR ColorStreamerService::Run()
         const auto previewActive = (socket >= 0) || wsListenersPresent;
         frameEventListener.SetWakeEnabled(previewActive);
 
-        if (frameEventListener.CheckAndClearNewFrameAvailable() && leds != nullptr)
+        if (frameEventListener.CheckAndClearNewFrameAvailable() && previewActive)
         {
-            if (previewActive)
+            // Rendering can swap frame buffers and a topology change can free
+            // them. Snapshot the dimensions and pixels together, then send
+            // the private copy without holding up the renderer.
+            size_t activeLEDCount = 0;
             {
-                previewPacket->header = COLOR_DATA_PACKET_HEADER;
-                previewPacket->width  = graphics.GetMatrixWidth();
-                previewPacket->height = graphics.GetMatrixHeight();
-                memcpy(previewPacket->colors, leds, sizeof(CRGB) * activeLEDCount);
+                std::lock_guard guard(g_render_mutex);
+                const auto& graphics = effectManager.g();
+                if (graphics.leds && graphics.GetLEDCount() <= NUM_LEDS)
+                {
+                    activeLEDCount = graphics.GetLEDCount();
+                    previewPacket->header = COLOR_DATA_PACKET_HEADER;
+                    previewPacket->width  = graphics.GetMatrixWidth();
+                    previewPacket->height = graphics.GetMatrixHeight();
+                    memcpy(previewPacket->colors, graphics.leds, sizeof(CRGB) * activeLEDCount);
+                }
+            }
 
+            if (activeLEDCount > 0)
+            {
                 // Prefer the websocket preview transport used by the local UI. The legacy raw TCP
                 // preview socket remains available for external tools, but we do not drive both
                 // transports simultaneously for the same frame.

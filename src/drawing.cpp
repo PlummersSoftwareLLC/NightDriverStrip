@@ -34,6 +34,7 @@
 #include <algorithm>
 #include <ArduinoOTA.h>
 #include <cmath>
+#include <esp_timer.h>
 #include <limits>
 #include <mutex>
 
@@ -48,14 +49,15 @@
 #include "effects/matrix/spectrumeffects.h"
 
 static DRAM_ATTR CRGB l_SinglePixel = CRGB::Blue;
-static DRAM_ATTR uint64_t l_usLastWifiDraw = 0;
+static DRAM_ATTR int64_t l_usLastWifiDraw = 0;
 static DRAM_ATTR bool l_WiFiActivityActive = false;
 static uint32_t l_FrameCountThisSecond = 0;
 static uint32_t l_LastSecondBoundaryMs = 0;
 
-static uint32_t MicrosSinceLastWifiDraw()
+static int64_t MicrosSinceLastWifiDraw()
 {
-    return micros() - static_cast<uint32_t>(l_usLastWifiDraw);
+    // A 32-bit micros() delta would suppress local drawing again every 71 minutes.
+    return esp_timer_get_time() - l_usLastWifiDraw;
 }
 
 #if WIFI_ACTIVITY_PIN >= 0
@@ -123,13 +125,11 @@ size_t WiFiDraw()
 
     std::lock_guard guard(g_buffer_mutex);
 
+    timeval tv;
+    gettimeofday(&tv, nullptr);
     size_t pixelsDrawn = 0;
     for (auto& bufferManager : g_ptrSystem->GetBufferManagers())
     {
-
-        timeval tv;
-        gettimeofday(&tv, nullptr);
-
         // Pull buffers out of the queue.
 
         if (false == bufferManager.IsEmpty())
@@ -153,16 +153,19 @@ size_t WiFiDraw()
             pBuffer = bufferManager.GetOldestBuffer();
             #endif
 
-            if (pBuffer)
+            if (pBuffer && pBuffer->Length() > 0)
             {
-                l_usLastWifiDraw = micros();
-                debugV("Calling LEDBuffer::Draw from wire with %zu/%zu pixels.", pixelsDrawn, pBuffer->_pStrand->GetLEDCount());
+                debugV("Calling LEDBuffer::Draw from wire with %lu pixels.", (unsigned long)pBuffer->Length());
                 pBuffer->DrawBuffer();
-                // In case we drew some pixels and then drew 0 due a failure, we want to return a positive
-                // number of pixels drawn so the caller knows we did in fact render.
                 pixelsDrawn += pBuffer->Length();
             }
         }
+    }
+    if (pixelsDrawn > 0)
+    {
+        l_usLastWifiDraw = esp_timer_get_time();
+        // Local fades stop advancing while WiFi owns the display.
+        g_Values.Fader = 255;
     }
     debugV("WifIDraw claims to have drawn %zu pixels", pixelsDrawn);
     return pixelsDrawn;
