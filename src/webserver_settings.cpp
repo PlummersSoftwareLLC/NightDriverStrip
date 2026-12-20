@@ -303,28 +303,46 @@ SuccessResultWithMessage CWebServer::ValidateLegacyDeviceSettings(AsyncWebServer
             return { false, validationMessage };
     }
 
-    if (pRequest->hasParam(DeviceConfig::PowerLimitTag, true, false))
+    for (const char* name : {DeviceConfig::MatrixWidthTag, DeviceConfig::MatrixHeightTag})
     {
-        auto [isValid, validationMessage] =
-            deviceConfig.ValidatePowerLimit(pRequest->getParam(DeviceConfig::PowerLimitTag, true, false)->value().toInt());
+        const auto* param = pRequest->getParam(name, true, false);
+        if (param && !ParseInteger<uint16_t>(param->value()))
+            return { false, String(name) + " must be an unsigned 16-bit integer" };
+    }
+
+    for (const char* name : {DeviceConfig::WS281xChannelCountTag, "effectInterval"})
+    {
+        const auto* param = pRequest->getParam(name, true, false);
+        if (param && !ParseInteger<size_t>(param->value()))
+            return { false, String(name) + " must be a non-negative integer" };
+    }
+
+    if (const auto* param = pRequest->getParam(DeviceConfig::PowerLimitTag, true, false))
+    {
+        const auto value = ParseInteger<int>(param->value());
+        if (!value)
+            return { false, "powerLimit must be an integer" };
+        auto [isValid, validationMessage] = deviceConfig.ValidatePowerLimit(*value);
         if (!isValid)
             return { false, validationMessage };
     }
 
-    if (pRequest->hasParam(DeviceConfig::BrightnessTag, true, false))
+    if (const auto* param = pRequest->getParam(DeviceConfig::BrightnessTag, true, false))
     {
-        auto [isValid, validationMessage] =
-            deviceConfig.ValidateBrightness(pRequest->getParam(DeviceConfig::BrightnessTag, true, false)->value().toInt());
+        const auto value = ParseInteger<int>(param->value());
+        if (!value)
+            return { false, "brightness must be an integer" };
+        auto [isValid, validationMessage] = deviceConfig.ValidateBrightness(*value);
         if (!isValid)
             return { false, validationMessage };
     }
 
-    if (pRequest->hasParam(DeviceConfig::AudioInputPinTag, true, false))
+    if (const auto* param = pRequest->getParam(DeviceConfig::AudioInputPinTag, true, false))
     {
-        auto [isValid, validationMessage] =
-            deviceConfig.ValidateAudioInputPin(pRequest->getParam(DeviceConfig::AudioInputPinTag, true, false)->value().toInt());
-        if (!isValid)
-            return { false, validationMessage };
+        const auto value = ParseInteger<int>(param->value());
+        if (!value)
+            return { false, "audioInputPin must be an integer" };
+        return deviceConfig.ValidateAudioInputPin(*value);
     }
 
     return { true, "" };
@@ -459,9 +477,6 @@ void CWebServer::ValidateAndSetSetting(AsyncWebServerRequest * pRequest)
     {
         auto& settingSpec = settingSpecWrapper.get();
 
-        if (settingSpec.ApiPath)
-            continue;
-
         if (pRequest->hasParam(settingSpec.Name, true))
         {
             if (paramName.isEmpty())
@@ -480,22 +495,8 @@ void CWebServer::ValidateAndSetSetting(AsyncWebServerRequest * pRequest)
         return;
     }
 
-    auto validator = _settingValidators.find(paramName);
-    if (validator != _settingValidators.end())
-    {
-        const String &paramValue = pRequest->getParam(paramName, true)->value();
-        bool isValid;
-        String validationMessage;
-
-        std::tie(isValid, validationMessage) = validator->second(paramValue);
-
-        if (!isValid)
-        {
-            AddCORSHeaderAndSendBadRequest(pRequest, validationMessage);
-            return;
-        }
-    }
-
+    // Use the same validation as /settings, including for fields that also
+    // have a unified API path.
     auto [settingsApplied, settingsMessage] = SetSettingsIfPresent(pRequest);
     if (!settingsApplied)
     {

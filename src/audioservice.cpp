@@ -181,14 +181,13 @@ AudioConfig AudioConfig::FromCurrentSettings()
 {
     AudioConfig cfg = FromCompileDefaults();
 
-    // Overlay any persisted audio input pin from DeviceConfig if one is
-    // available. -1 is the sentinel meaning "use the compile default";
-    // anything >= 0 is a real GPIO and overrides.
+    // Match InitAudioInput and SampleAudio. A pin of -1 disables hardware
+    // and must compare differently from the compiled GPIO during live apply.
     if (g_ptrSystem && g_ptrSystem->HasDeviceConfig())
     {
-        const int persistedPin = g_ptrSystem->GetDeviceConfig().GetAudioInputPin();
-        if (persistedPin >= 0)
-            cfg.audioInputPin = persistedPin;
+        cfg.audioInputPin = g_ptrSystem->GetDeviceConfig().GetAudioInputPin();
+        if (cfg.mode == Mode::I2SExternal)
+            cfg.dataPin = cfg.audioInputPin;
     }
     return cfg;
 }

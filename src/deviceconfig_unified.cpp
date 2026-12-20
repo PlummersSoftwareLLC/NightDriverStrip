@@ -105,20 +105,20 @@ ResultWithMessage<std::optional<int>> DeviceConfig::ResolveUnifiedAudioInputPin(
 {
     std::optional<int> requestedAudioInputPin;
 
-    if (device[DeviceConfig::AudioInputPinTag].is<int>())
-        requestedAudioInputPin = device[DeviceConfig::AudioInputPinTag].as<int>();
-
-    if (device["audio"].is<JsonObjectConst>())
+    // Accept the documented nested inputPin as well as the audioInputPin
+    // spelling returned by existing firmware.
+    const auto audio = device["audio"].as<JsonObjectConst>();
+    for (const auto pin : {device[AudioInputPinTag], audio["audioInputPin"], audio["inputPin"]})
     {
-        auto audio = device["audio"].as<JsonObjectConst>();
-        if (audio["audioInputPin"].is<int>())
-        {
-            const int nestedAudioInputPin = audio["audioInputPin"].as<int>();
-            if (requestedAudioInputPin.has_value() && requestedAudioInputPin.value() != nestedAudioInputPin)
-                return { std::nullopt, "Malformed request" };
+        if (pin.isNull())
+            continue;
+        if (!pin.is<int>())
+            return { std::nullopt, "audioInputPin must be an integer" };
 
-            requestedAudioInputPin = nestedAudioInputPin;
-        }
+        const int value = pin.as<int>();
+        if (requestedAudioInputPin && *requestedAudioInputPin != value)
+            return { std::nullopt, "Malformed request" };
+        requestedAudioInputPin = value;
     }
 
     return { requestedAudioInputPin, "" };
@@ -126,6 +126,20 @@ ResultWithMessage<std::optional<int>> DeviceConfig::ResolveUnifiedAudioInputPin(
 
 namespace
 {
+    bool ParseOutputPins(JsonArrayConst pins, std::array<int8_t, NUM_CHANNELS>& target, bool& touched)
+    {
+        for (size_t i = 0; i < target.size() && i < pins.size(); ++i)
+        {
+            if (pins[i].isNull()) // Sparse updates leave earlier channels unchanged.
+                continue;
+            if (!pins[i].is<int8_t>())
+                return false;
+            target[i] = pins[i].as<int8_t>();
+            touched = true;
+        }
+        return true;
+    }
+
     ResultWithMessage<std::optional<uint16_t>> ParseTopologyDimension(JsonObjectConst topology, const char* key)
     {
         auto value = topology[key];
@@ -393,18 +407,8 @@ SuccessResultWithMessage DeviceConfig::ParseAndValidateUnifiedSettings(JsonObjec
                 out.requestedRuntimeConfig.outputs.colorOrder = colorOrder.value();
                 out.runtimeConfigTouched = true;
             }
-            if (ws281x["pins"].is<JsonArrayConst>())
-            {
-                auto pins = ws281x["pins"].as<JsonArrayConst>();
-                for (size_t i = 0; i < out.requestedRuntimeConfig.outputs.outputPins.size() && i < pins.size(); ++i)
-                {
-                    if (pins[i].is<int>())
-                    {
-                        out.requestedRuntimeConfig.outputs.outputPins[i] = pins[i].as<int>();
-                        out.runtimeConfigTouched = true;
-                    }
-                }
-            }
+            if (!ParseOutputPins(ws281x["pins"].as<JsonArrayConst>(), out.requestedRuntimeConfig.outputs.outputPins, out.runtimeConfigTouched))
+                return { false, "invalid WS281x data pin" };
         }
 
         if (outputs["apa102"].is<JsonObjectConst>())
@@ -424,30 +428,10 @@ SuccessResultWithMessage DeviceConfig::ParseAndValidateUnifiedSettings(JsonObjec
                 out.requestedRuntimeConfig.outputs.colorOrder = colorOrder.value();
                 out.runtimeConfigTouched = true;
             }
-            if (apa102["dataPins"].is<JsonArrayConst>())
-            {
-                auto pins = apa102["dataPins"].as<JsonArrayConst>();
-                for (size_t i = 0; i < out.requestedRuntimeConfig.outputs.outputPins.size() && i < pins.size(); ++i)
-                {
-                    if (pins[i].is<int>())
-                    {
-                        out.requestedRuntimeConfig.outputs.outputPins[i] = pins[i].as<int>();
-                        out.runtimeConfigTouched = true;
-                    }
-                }
-            }
-            if (apa102["clockPins"].is<JsonArrayConst>())
-            {
-                auto pins = apa102["clockPins"].as<JsonArrayConst>();
-                for (size_t i = 0; i < out.requestedRuntimeConfig.outputs.clockPins.size() && i < pins.size(); ++i)
-                {
-                    if (pins[i].is<int>())
-                    {
-                        out.requestedRuntimeConfig.outputs.clockPins[i] = pins[i].as<int>();
-                        out.runtimeConfigTouched = true;
-                    }
-                }
-            }
+            if (!ParseOutputPins(apa102["dataPins"].as<JsonArrayConst>(), out.requestedRuntimeConfig.outputs.outputPins, out.runtimeConfigTouched))
+                return { false, "invalid APA102 data pin" };
+            if (!ParseOutputPins(apa102["clockPins"].as<JsonArrayConst>(), out.requestedRuntimeConfig.outputs.clockPins, out.runtimeConfigTouched))
+                return { false, "invalid APA102 clock pin" };
         }
     }
 
@@ -505,17 +489,11 @@ SuccessResultWithMessage DeviceConfig::ParseAndValidateUnifiedSettings(JsonObjec
             out.brightness = requestedBrightness;
         }
 
-        const bool hasTopLevelAudioInputPin = device[DeviceConfig::AudioInputPinTag].is<int>();
-        const bool hasNestedAudioInputPin =
-            device["audio"].is<JsonObjectConst>()
-            && device["audio"].as<JsonObjectConst>()["audioInputPin"].is<int>();
-
-        if (hasTopLevelAudioInputPin || hasNestedAudioInputPin)
+        auto [requestedAudioInputPin, audioPinResolveMessage] = ResolveUnifiedAudioInputPin(device);
+        if (!audioPinResolveMessage.isEmpty())
+            return { false, audioPinResolveMessage };
+        if (requestedAudioInputPin)
         {
-            auto [requestedAudioInputPin, audioPinResolveMessage] = ResolveUnifiedAudioInputPin(device);
-            if (!requestedAudioInputPin.has_value())
-                return { false, audioPinResolveMessage };
-
             auto [isValid, validationMessage] = ValidateAudioInputPin(requestedAudioInputPin.value());
             if (!isValid)
                 return { false, validationMessage };

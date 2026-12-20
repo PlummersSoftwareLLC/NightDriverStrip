@@ -68,20 +68,22 @@ bool CWebServer::PushPostParamIfPresent<bool>(const AsyncWebServerRequest * pReq
 template<>
 bool CWebServer::PushPostParamIfPresent<size_t>(const AsyncWebServerRequest * pRequest, const String &paramName, ValueSetter<size_t> setter)
 {
-    return PushPostParamIfPresent<size_t>(pRequest, paramName, std::move(setter), [](const AsyncWebParameter * param) constexpr
-    {
-        return strtoul(param->value().c_str(), nullptr, 10);
-    });
+    const auto* param = pRequest->getParam(paramName, true, false);
+    if (!param)
+        return false;
+    const auto value = ParseInteger<size_t>(param->value());
+    return value && setter(*value);
 }
 
 // Push param that represents an int
 template<>
 bool CWebServer::PushPostParamIfPresent<int>(const AsyncWebServerRequest * pRequest, const String &paramName, ValueSetter<int> setter)
 {
-    return PushPostParamIfPresent<int>(pRequest, paramName, std::move(setter), [](const AsyncWebParameter * param) constexpr
-    {
-        return std::stoi(param->value().c_str());
-    });
+    const auto* param = pRequest->getParam(paramName, true, false);
+    if (!param)
+        return false;
+    const auto value = ParseInteger<int>(param->value());
+    return value && setter(*value);
 }
 
 // Push param that represents a color
@@ -103,13 +105,7 @@ void CWebServer::AddCORSHeaderAndSendResponse<AsyncJsonResponse>(AsyncWebServerR
 }
 
 CWebServer::CWebServer()
-        : _server(NetworkPort::Webserver), _staticStats(),
-            _settingValidators({
-                { DeviceConfig::OpenWeatherApiKeyTag, [](const String& value) { return g_ptrSystem->GetDeviceConfig().ValidateOpenWeatherAPIKey(value); } },
-                { DeviceConfig::PowerLimitTag,        [](const String& value) { return g_ptrSystem->GetDeviceConfig().ValidatePowerLimit(value); } },
-                { DeviceConfig::BrightnessTag,        [](const String& value) { return g_ptrSystem->GetDeviceConfig().ValidateBrightness(value); } },
-                { DeviceConfig::AudioInputPinTag,     [](const String& value) { return g_ptrSystem->GetDeviceConfig().ValidateAudioInputPin(value.toInt()); } }
-            })
+        : _server(NetworkPort::Webserver), _staticStats()
 {}
 
 // Member function implementations
@@ -293,7 +289,8 @@ long CWebServer::GetEffectIndexFromParam(AsyncWebServerRequest * pRequest, bool 
     if (!pRequest->hasParam("effectIndex", post, false))
         return -1;
 
-    return strtol(pRequest->getParam("effectIndex", post, false)->value().c_str(), nullptr, 10);
+    const auto index = ParseInteger<long>(pRequest->getParam("effectIndex", post, false)->value());
+    return index && *index >= 0 ? *index : -1;
 }
 
 void CWebServer::SendBufferOverflowResponse(AsyncWebServerRequest * pRequest)

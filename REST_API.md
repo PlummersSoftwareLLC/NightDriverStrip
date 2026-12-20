@@ -215,7 +215,8 @@ When retrieving settings, sensitive properties (like API keys) are not returned.
 When changing settings:
 
 - All parameters are optional. Only settings that are sent in the POST parameters are modified. All other settings are unchanged.
-- No validation of values provided takes place. There is a [separate endpoint with which an individual setting can be changed after validation](#set-setting-with-validation).
+- Both POST endpoints check numeric fields such as brightness, power limit, audio pin and matrix dimensions before applying changes. The [single-setting endpoint](#set-setting-with-validation) accepts one known setting at a time.
+- For individual strip GPIOs, use the pin arrays in [unified device settings](#unified-device-settings). The flat form does not apply per-channel pin fields.
 - Changed settings will be applied immediately, but it takes a few seconds before they are persisted beyond restarts.
 
 #### Retrieve device settings
@@ -235,6 +236,7 @@ When changing settings:
 | Method | POST | |
 | Parameters | | One or more settings that have been returned by the [Get device setting specifications endpoint](#get-device-setting-specifications). |
 | Response | 200 (OK) | A JSON blob with the current values for the device's configuration settings, after applying the values in the request's POST parameters. |
+| | 400 (Bad Request) | A value failed validation or the device could not apply the requested configuration. |
 
 ### Set setting with validation
 
@@ -304,8 +306,8 @@ For groups where the response (or schema) reports `liveApply: false`, changes to
 | | `device.ntpServer` | NTP server hostname. |
 | | `device.rememberCurrentEffect` | Whether to resume the last-active effect on reboot (`true`/`false`). |
 | | `device.powerLimit` | Power consumption limit in milliwatts. |
-| | `device.brightness` | LED brightness (0–255). |
-| | `device.audioInputPin` or `device.audio.inputPin` | GPIO pin number for the audio input. Both fields are accepted; providing conflicting values in the same request is an error. |
+| | `device.brightness` | Raw LED brightness, normally 13–255. See the brightness slider's `widget.displayScale.rawMin` and `rawMax` in `/settings/specs` for the device's limits. |
+| | `device.audioInputPin`, `device.audio.inputPin` or `device.audio.audioInputPin` | GPIO pin number for the audio input. GET returns the last spelling. Conflicting values in the same request are rejected. On configurable I2S builds, `-1` disables microphone sampling. |
 | | `device.globalColor` | Global LED color override, as a 24-bit integer. |
 | | `device.secondColor` | Secondary LED color, as a 24-bit integer. |
 | | `device.applyGlobalColors` | Whether the global/secondary color override is active (`true`/`false`). |

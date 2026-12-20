@@ -459,12 +459,12 @@ void JSONWriter::Run()
             if (haltWrites.load())
                 continue;
 
-            unsigned long holdUntil = latestFlagMs.load() + JSON_WRITER_DELAY;
-            unsigned long now = millis();
-            if (now >= holdUntil)
+            const unsigned long lastFlag = latestFlagMs.load();
+            const unsigned long elapsed = millis() - lastFlag;
+            if (elapsed >= JSON_WRITER_DELAY)
                 break;
 
-            notifyWait = pdMS_TO_TICKS(holdUntil - now);
+            notifyWait = pdMS_TO_TICKS(JSON_WRITER_DELAY - elapsed);
         }
 
         std::vector<std::shared_ptr<JSONWriter::WriterEntry>> writersSnapshot;
